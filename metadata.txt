@@ -12,7 +12,7 @@ name=Disconnected Islands Modified
 qgisMinimumVersion=3.0
 qgisMaximumVersion=4.99
 description=Finds disconnected "islands" in a transport network layer, so that a routing tool will work between all nodes, duplicates the selected line layer to modify geometry and make the lines closest to the select point layer converge onto with context. A tolerance field allows for imperfect topology. Now supports options for vertices. Original author "Peter Smythe @ AfriGIS"
-version=2.3.2
+version=2.3.3
 author=Magnus Jespersgaard
 email=magnus.jespersgaard@gmail.com
 
@@ -33,6 +33,9 @@ repository=https://github.com/gR1ox/QGISDisconnectedIslandsModified
 
 # Uncomment the following line and add your changelog:
 changelog=
+    Version 2.3.3 (2026-11-27)
+    - Added optional degrouping using a selected point layer, with cabinet-pair/shared grouping.
+    - Refactored the processing flow, removed diagnostic logging, and documented cabinet-pair grouping.
     Version 2.3.2 (2026-11-20)
     - Remade copying of old layer, since it changed its geometry, now prompts user to save the new layer on their computer.
 	Version 2.3.1 (2026-11-13)

@@ -27,12 +27,22 @@ import os
 # and PyQt6 in QGIS 4, so this single import works on both.
 from qgis.PyQt import uic
 from qgis.PyQt import QtWidgets
+from qgis.core import QgsProject
 
 FORM_CLASS, _ = uic.loadUiType(os.path.join(
     os.path.dirname(__file__), 'disconnected_islands_modified_dialog_base.ui'))
 
 
 class DisconnectedIslandsModifiedDialog(QtWidgets.QDialog, FORM_CLASS):
+    def onDropDownChange(self):
+        self.attributeNameEditBox.clear()
+        lineName = self.layerRoadComboBox.currentText()
+        lineLayer = QgsProject.instance().mapLayersByName(lineName)[0]
+        try:
+            self.attributeNameEditBox.addItems([attr for attr in lineLayer.attributeAliases()])
+        except Exception as e:
+            pass
+
     def __init__(self, parent=None):
         """Constructor."""
         super(DisconnectedIslandsModifiedDialog, self).__init__(parent)
@@ -40,3 +50,4 @@ class DisconnectedIslandsModifiedDialog(QtWidgets.QDialog, FORM_CLASS):
         # After setupUI you can access any designer object by doing
         # self.<objectname>, and you can use autoconnect slots.
         self.setupUi(self)
+        self.layerRoadComboBox.currentTextChanged.connect(self.onDropDownChange)
