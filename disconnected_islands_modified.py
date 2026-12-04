@@ -49,10 +49,13 @@ from qgis.core import (
     QgsCoordinateTransform,
     QgsVectorDataProvider,
     QgsField,
+    QgsRectangle,
+    QgsSpatialIndex,
     QgsSymbol,
     QgsRendererCategory,
     QgsCategorizedSymbolRenderer,
     QgsGeometry,
+    QgsFeature,
     QgsPointXY,
     QgsWkbTypes,
 )
@@ -125,7 +128,6 @@ class DisconnectedIslandsModified(object):
         # noinspection PyTypeChecker,PyArgumentList,PyCallByClass
         return QCoreApplication.translate('DisconnectedIslandsModified', message)
 
-
     def add_action(
         self,
         icon_path,
@@ -174,7 +176,6 @@ class DisconnectedIslandsModified(object):
             text=self.tr(u'Check for Disconnected Islands Modified'),
             callback=self.run,
             parent=self.iface.mainWindow())
-
 
     def unload(self):
         """Removes the plugin menu item and icon from QGIS GUI."""
@@ -237,26 +238,16 @@ class DisconnectedIslandsModified(object):
     def _networkNodeKey(self, point, tolerance):
         return (int(point.x() / tolerance), int(point.y() / tolerance))
 
-    def _coordinateInsideNodeCell(self, value, node_index, tolerance):
-        """Return the closest safe coordinate in a node's int()-quantized cell."""
-        margin = max(tolerance * 1e-9, abs(value) * 1e-15)
-        if node_index > 0:
-            lower = node_index * tolerance
-            upper = (node_index + 1) * tolerance
-        elif node_index < 0:
-            lower = (node_index - 1) * tolerance
-            upper = node_index * tolerance
-        else:
-            lower = -tolerance
-            upper = tolerance
-        return min(max(value, lower + margin), upper - margin)
-
     def prepareLineDegrouping(self, lineLayer, pointLayer, tolerance):
-        """Move cabinet line ends temporarily so the graph keeps them separate."""
+        """Find cabinet points that cut line features in the graph.
+
+        A point can match either a line endpoint or a point along its interior.
+        This method does not edit geometry; it records graph cut positions.
+        Interior matches are later written as separate output line features.
+        """
         if pointLayer.geometryType() != QgsWkbTypes.PointGeometry:
             raise ValueError("The degrouping layer must contain point geometries.")
 
-        self._degroupEndpointPointIds = {}
         tolerance = max(float(tolerance), 1e-6)
         coordinateTransform = None
         if pointLayer.crs() != lineLayer.crs():
@@ -266,9 +257,9 @@ class DisconnectedIslandsModified(object):
                 QgsProject.instance().transformContext(),
             )
 
-        targetNodeKeys = set()
-        pointFeatureIdsByKey = {}
-        pointCoordinatesByKey = {}
+        cabinetPointsByIndexId = {}
+        cabinetPointIndex = QgsSpatialIndex()
+        spatialIndexId = 0
         for pointFeature in pointLayer.getFeatures():
             pointGeometry = pointFeature.geometry()
             if pointGeometry.isEmpty():
@@ -281,419 +272,125 @@ class DisconnectedIslandsModified(object):
             for point in points:
                 if coordinateTransform is not None:
                     point = coordinateTransform.transform(point)
-                nodeKey = self._networkNodeKey(point, tolerance)
-                targetNodeKeys.add(nodeKey)
-                pointFeatureIdsByKey.setdefault(nodeKey, []).append(
-                    pointFeature.id()
+                point = QgsPointXY(point)
+                indexFeature = QgsFeature()
+                indexFeature.setId(spatialIndexId)
+                indexFeature.setGeometry(QgsGeometry.fromPointXY(point))
+                if not cabinetPointIndex.addFeature(indexFeature):
+                    raise RuntimeError(
+                        "Could not index degroup point feature {}.".format(
+                            pointFeature.id()
+                        )
+                    )
+                cabinetPointsByIndexId[spatialIndexId] = (
+                    pointFeature.id(),
+                    point,
                 )
-                pointCoordinatesByKey.setdefault(nodeKey, []).append(
-                    (pointFeature.id(), QgsPointXY(point))
-                )
+                spatialIndexId += 1
 
-        graphUsesAllVertices = self.dlg.allRadioButton.isChecked()
-        occupiedNodeKeys = set()
-        linesById = {}
-        endpoints = []
+        cutsByFeature = {}
+        mergeDistance = max(tolerance * 1e-6, 1e-9)
         for feature in lineLayer.getFeatures():
-            originalGeometry = QgsGeometry(feature.geometry())
-            geometry = QgsGeometry(originalGeometry)
+            geometry = QgsGeometry(feature.geometry())
             QgsGeometry.convertToSingleType(geometry)
             line = geometry.asPolyline()
             if len(line) < 2:
                 continue
 
-            featureId = feature.id()
-            linesById[featureId] = (originalGeometry, list(line))
-            graphPoints = line if graphUsesAllVertices else (line[0], line[-1])
-            occupiedNodeKeys.update(
-                self._networkNodeKey(point, tolerance) for point in graphPoints
-            )
-
-            for endpointIndex in sorted(set((0, len(line) - 1))):
-                endpoint = line[endpointIndex]
-                nodeKey = self._networkNodeKey(endpoint, tolerance)
-                if nodeKey in targetNodeKeys:
-                    endpoints.append(
-                        (featureId, endpointIndex, endpoint, nodeKey)
-                    )
-                    self._degroupEndpointPointIds[
-                        (featureId, endpointIndex)
-                    ] = list(pointFeatureIdsByKey.get(nodeKey, []))
-                else:
-                    nearbyPoints = []
-                    for dx in (-1, 0, 1):
-                        for dy in (-1, 0, 1):
-                            if dx == 0 and dy == 0:
-                                continue
-                            nearbyKey = (nodeKey[0] + dx, nodeKey[1] + dy)
-                            nearby = pointCoordinatesByKey.get(nearbyKey, [])
-                            for pointFeatureId, point in nearby:
-                                distance = endpoint.distance(point)
-                                if distance <= tolerance:
-                                    nearbyPoints.append(
-                                        (distance, pointFeatureId, nearbyKey)
-                                    )
-
-                    if nearbyPoints:
-                        nearestPoint = min(nearbyPoints)
-                        endpoints.append(
-                            (featureId, endpointIndex, endpoint, nodeKey)
-                        )
-                        self._degroupEndpointPointIds[
-                            (featureId, endpointIndex)
-                        ] = [nearestPoint[1]]
-
-        if not endpoints:
-            return {}
-
-        maxOffset = tolerance * 2
-        cellSearchRadius = int(maxOffset / tolerance) + 2
-        endpointOptions = {}
-        for featureId, endpointIndex, endpoint, sourceKey in endpoints:
-            options = []
-            for xIndex in range(
-                sourceKey[0] - cellSearchRadius,
-                sourceKey[0] + cellSearchRadius + 1,
-            ):
-                x = self._coordinateInsideNodeCell(
-                    endpoint.x(), xIndex, tolerance
+            cumulativeDistances = [0.0]
+            for start, end in zip(line, line[1:]):
+                cumulativeDistances.append(
+                    cumulativeDistances[-1] + start.distance(end)
                 )
-                for yIndex in range(
-                    sourceKey[1] - cellSearchRadius,
-                    sourceKey[1] + cellSearchRadius + 1,
+
+            nearestMatchesByPointId = {}
+            for segmentIndex, (start, end) in enumerate(zip(line, line[1:])):
+                searchRectangle = QgsRectangle(
+                    min(start.x(), end.x()) - tolerance,
+                    min(start.y(), end.y()) - tolerance,
+                    max(start.x(), end.x()) + tolerance,
+                    max(start.y(), end.y()) + tolerance,
+                )
+                for pointIndexId in cabinetPointIndex.intersects(
+                    searchRectangle
                 ):
-                    candidateKey = (xIndex, yIndex)
-                    if candidateKey in occupiedNodeKeys:
+                    pointFeatureId, cabinetPoint = (
+                        cabinetPointsByIndexId[pointIndexId]
+                    )
+                    dx = end.x() - start.x()
+                    dy = end.y() - start.y()
+                    segmentLengthSquared = dx * dx + dy * dy
+                    if segmentLengthSquared == 0:
                         continue
-                    y = self._coordinateInsideNodeCell(
-                        endpoint.y(), yIndex, tolerance
+
+                    fraction = (
+                        (cabinetPoint.x() - start.x()) * dx
+                        + (cabinetPoint.y() - start.y()) * dy
+                    ) / segmentLengthSquared
+                    fraction = min(max(fraction, 0.0), 1.0)
+                    projectedPoint = QgsPointXY(
+                        start.x() + fraction * dx,
+                        start.y() + fraction * dy,
                     )
-                    candidate = QgsPointXY(x, y)
-                    if self._networkNodeKey(candidate, tolerance) != candidateKey:
-                        continue
-                    distance = endpoint.distance(candidate)
-                    if distance <= maxOffset:
-                        options.append((candidateKey, candidate, distance))
-            options.sort(key=lambda option: (option[2], option[0]))
-            endpointOptions[(featureId, endpointIndex)] = options
-
-        assignedNodeKeys = {}
-        assignedEndpoints = {}
-
-        def assignEndpoint(endpointKey, visitedNodeKeys):
-            for nodeKey, candidate, _ in endpointOptions[endpointKey]:
-                if nodeKey in visitedNodeKeys:
-                    continue
-                visitedNodeKeys.add(nodeKey)
-                previousEndpoint = assignedNodeKeys.get(nodeKey)
-                if previousEndpoint is None or assignEndpoint(
-                    previousEndpoint, visitedNodeKeys
-                ):
-                    assignedNodeKeys[nodeKey] = endpointKey
-                    assignedEndpoints[endpointKey] = (nodeKey, candidate)
-                    return True
-            return False
-
-        endpointOrder = sorted(
-            endpointOptions,
-            key=lambda key: (len(endpointOptions[key]), key[0], key[1]),
-        )
-        for endpointKey in endpointOrder:
-            if not endpointOptions[endpointKey] or not assignEndpoint(
-                endpointKey, set()
-            ):
-                raise ValueError(
-                    "Could not assign a unique degrouping position within "
-                    "2 tolerance units. Nearby graph-node cells are occupied."
-                )
-
-        updatedLines = {}
-        originalGeometries = {}
-        for endpointKey, (_, candidate) in assignedEndpoints.items():
-            featureId, endpointIndex = endpointKey
-            if featureId not in updatedLines:
-                originalGeometry, line = linesById[featureId]
-                originalGeometries[featureId] = QgsGeometry(originalGeometry)
-                updatedLines[featureId] = line
-            updatedLines[featureId][endpointIndex] = candidate
-
-        lineLayer.beginEditCommand("Temporarily degroup line endpoints")
-        try:
-            for featureId in sorted(updatedLines):
-                temporaryGeometry = QgsGeometry.fromPolylineXY(
-                    updatedLines[featureId]
-                )
-                if not lineLayer.changeGeometry(featureId, temporaryGeometry):
-                    raise RuntimeError(
-                        "Could not temporarily move line feature {}.".format(
-                            featureId
-                        )
+                    distance = cabinetPoint.distance(projectedPoint)
+                    chainage = (
+                        cumulativeDistances[segmentIndex]
+                        + fraction * segmentLengthSquared ** 0.5
                     )
-            lineLayer.endEditCommand()
-        except Exception:
-            lineLayer.destroyEditCommand()
-            raise
-
-        return originalGeometries
-
-    def assignCabinetPairGroups(
-        self, connectedComponents, terminalOccurrencesByNode, nx
-    ):
-        """Assign lines to cabinet-pair, shared, or unpaired groups.
-
-        ``terminalOccurrencesByNode`` maps graph nodes to terminal occurrences
-        in the form ``(cabinet IDs, feature ID, endpoint index)``. Keeping the
-        feature and endpoint in each record matters: two lines touching the
-        same cabinet are still separate terminal occurrences.
-
-        Each connected component is simplified for bridge and biconnected
-        block analysis, while its original MultiGraph edges are retained so
-        parallel line features are not lost. A bridge divides the component
-        into two sides. The terminals on those sides determine whether its
-        line belongs to one cabinet pair, is shared by multiple routes, or
-        has an unpaired end. Non-bridge edges are classified using the
-        terminals in their biconnected block, which identifies regions with
-        alternate routes. Bridge edges are classified separately because
-        their blocks may contain only one edge.
-
-        Descriptive group keys are converted to sorted integer IDs at the end,
-        so numbering is repeatable for the same graph.
-        """
-        featureGroupTokens = {}
-        featureComponentById = {}
-        for componentIndex, component in enumerate(connectedComponents):
-            # Collect terminal occurrences and line IDs for this component.
-            featureIds = set()
-            componentTerminals = set()
-            for node in component.nodes():
-                componentTerminals.update(
-                    terminalOccurrencesByNode.get(node, set())
-                )
-            componentCabinets = {
-                terminal[0] for terminal in componentTerminals
-            }
-
-            for _, _, _, edgeData in component.edges(keys=True, data=True):
-                featureIds.add(edgeData["fid"])
-
-            if not featureIds:
-                continue
-            for featureId in featureIds:
-                featureComponentById[featureId] = componentIndex
-
-            # Bridge algorithms use a simple graph. Keep all original edges
-            # by node pair so parallel line features remain available and a
-            # duplicated connection is not mistaken for a single bridge.
-            simpleGraph = nx.Graph()
-            simpleGraph.add_nodes_from(component.nodes())
-            edgeRecordsByPair = {}
-            for startNode, endNode, _, edgeData in component.edges(
-                keys=True, data=True
-            ):
-                # frozenset makes the node pair independent of edge direction.
-                edgePair = frozenset((startNode, endNode))
-                edgeRecordsByPair.setdefault(edgePair, []).append(
-                    (edgeData["fid"], startNode, endNode)
-                )
-                simpleGraph.add_edge(startNode, endNode)
-
-            # A node pair is a true bridge only if one line feature connects
-            # it; parallel features provide an alternate connection.
-            bridgePairs = {
-                frozenset((startNode, endNode))
-                for startNode, endNode in nx.bridges(simpleGraph)
-            }
-            bridgePairs = {
-                edgePair
-                for edgePair in bridgePairs
-                if len(edgeRecordsByPair.get(edgePair, ())) == 1
-            }
-
-            # Record each edge's biconnected block and the terminals found in
-            # that block. Non-bridge blocks identify regions with alternate
-            # routes; bridge edges are classified separately below.
-            blockByPair = {}
-            blockTerminals = {}
-            for blockIndex, blockEdges in enumerate(
-                nx.biconnected_component_edges(simpleGraph)
-            ):
-                blockNodes = set()
-                for startNode, endNode in blockEdges:
-                    edgePair = frozenset((startNode, endNode))
-                    blockByPair[edgePair] = blockIndex
-                    blockNodes.update((startNode, endNode))
-                blockTerminals[blockIndex] = set().union(
-                    *(
-                        terminalOccurrencesByNode.get(node, set())
-                        for node in blockNodes
+                    candidate = (
+                        distance,
+                        chainage,
+                        projectedPoint,
+                        pointFeatureId,
                     )
-                ) if blockNodes else set()
-
-            # Root a spanning tree so terminal sets on both sides of each
-            # bridge can be found in one traversal rather than repeated
-            # searches through the component.
-            root = next(iter(simpleGraph.nodes()))
-            parent = {root: None}
-            traversal = [root]
-            for node in traversal:
-                for neighbour in simpleGraph.neighbors(node):
-                    if neighbour not in parent:
-                        parent[neighbour] = node
-                        traversal.append(neighbour)
-
-            subtreeTerminals = {
-                node: set(terminalOccurrencesByNode.get(node, set()))
-                for node in traversal
-            }
-            for node in reversed(traversal[1:]):
-                subtreeTerminals[parent[node]].update(subtreeTerminals[node])
-
-            totalTerminals = set(componentTerminals)
-            terminalPartitionByPair = {}
-            # Removing a bridge separates its child subtree from the rest.
-            # Exactly one terminal occurrence on each side makes an
-            # unambiguous cabinet pair.
-            for edgePair in bridgePairs:
-                startNode, endNode = tuple(edgePair)
-                if parent.get(startNode) == endNode:
-                    oneSide = subtreeTerminals[startNode]
-                elif parent.get(endNode) == startNode:
-                    oneSide = subtreeTerminals[endNode]
-                else:
-                    continue
-                otherSide = totalTerminals - oneSide
-                # Store both sides in a stable order so equivalent cuts get
-                # the same group key regardless of traversal direction.
-                partition = tuple(
-                    sorted(
-                        (
-                            tuple(sorted(oneSide)),
-                            tuple(sorted(otherSide)),
-                        )
-                    )
-                )
-                if len(oneSide) == 1 and len(otherSide) == 1:
-                    # The cut has one terminal occurrence on each side.
-                    oneCabinet = next(iter(oneSide))[0]
-                    otherCabinet = next(iter(otherSide))[0]
-                    edgeGroupKey = (
-                        "pair",
-                        tuple(sorted((oneCabinet, otherCabinet))),
-                    )
-                elif not oneSide or not otherSide:
-                    # A terminal-free side is not a cabinet-to-cabinet route.
-                    edgeGroupKey = (
-                        "unpaired",
-                        componentIndex,
-                        partition,
-                    )
-                else:
-                    # Multiple occurrences on either side make this section
-                    # shared/ambiguous rather than a unique cabinet pair.
-                    edgeGroupKey = (
-                        "shared",
-                        componentIndex,
-                        ("cut", partition),
-                    )
-                terminalPartitionByPair[edgePair] = edgeGroupKey
-
-            # Assign every original line edge its bridge partition or the
-            # terminal set of its biconnected block.
-            for edgePair, edgeRecords in edgeRecordsByPair.items():
-                if edgePair in terminalPartitionByPair:
-                    edgeToken = terminalPartitionByPair[edgePair]
-                else:
-                    blockIndex = blockByPair.get(edgePair)
-                    blockTerminalSet = blockTerminals.get(blockIndex, set())
-                    if blockIndex is None and len(edgePair) == 1:
-                        loopNode = next(iter(edgePair))
-                        blockTerminalSet = terminalOccurrencesByNode.get(
-                            loopNode, set()
-                        )
-                    blockCabinets = {
-                        terminal[0] for terminal in blockTerminalSet
-                    }
-                    # In a component containing at most two cabinets, an
-                    # internal block can be assigned to that pair. A block
-                    # with one cabinet is a self-pair (for example a loop).
-                    if len(componentCabinets) <= 2 and len(blockCabinets) in (
-                        1,
-                        2,
+                    nearestMatch = nearestMatchesByPointId.get(pointIndexId)
+                    if (
+                        nearestMatch is None
+                        or candidate[0] < nearestMatch[0]
                     ):
-                        pairTerminals = tuple(sorted(blockCabinets))
-                        if len(pairTerminals) == 1:
-                            pairTerminals = (pairTerminals[0], pairTerminals[0])
-                        edgeToken = ("pair", pairTerminals)
-                    elif not blockTerminalSet:
-                        # The block contains no selected cabinet endpoint.
-                        edgeToken = (
-                            "unpaired",
-                            componentIndex,
-                            ("block", blockIndex),
-                        )
-                    else:
-                        # A block spanning more than one possible pair is
-                        # kept separate as a shared/ambiguous section.
-                        edgeToken = (
-                            "shared",
-                            componentIndex,
-                            (
-                                "block",
-                                blockIndex,
-                                tuple(sorted(blockTerminalSet)),
-                            ),
-                        )
-                # All parallel line features for this node pair receive the
-                # same token; their individual IDs remain distinct.
-                for featureId, _, _ in edgeRecords:
-                    featureGroupTokens.setdefault(featureId, set()).add(
-                        edgeToken
+                        nearestMatchesByPointId[pointIndexId] = candidate
+
+            featureCuts = []
+            for pointIndexId, nearestMatch in nearestMatchesByPointId.items():
+                distance, chainage, projectedPoint, pointFeatureId = (
+                    nearestMatch
+                )
+                cabinetPoint = cabinetPointsByIndexId[pointIndexId][1]
+                sameGraphNode = self._networkNodeKey(
+                    cabinetPoint, tolerance
+                ) == self._networkNodeKey(projectedPoint, tolerance)
+                if distance > tolerance and not sameGraphNode:
+                    continue
+
+                featureCuts.append(
+                    {
+                        "chainage": chainage,
+                        "point": projectedPoint,
+                        "point_ids": [pointFeatureId],
+                        "distance": distance,
+                    }
+                )
+
+            featureCuts.sort(key=lambda cut: cut["chainage"])
+            mergedCuts = []
+            for cut in featureCuts:
+                if (
+                    mergedCuts
+                    and abs(
+                        mergedCuts[-1]["chainage"] - cut["chainage"]
+                    ) <= mergeDistance
+                ):
+                    mergedCuts[-1]["point_ids"].extend(cut["point_ids"])
+                    mergedCuts[-1]["distance"] = min(
+                        mergedCuts[-1]["distance"], cut["distance"]
                     )
+                else:
+                    mergedCuts.append(cut)
 
-        # A feature may contribute multiple graph edges. Keep that feature
-        # together in a shared group if its edges imply different groups.
-        featureGroupKeys = {}
-        for featureId, tokens in featureGroupTokens.items():
-            if len(tokens) == 1:
-                featureGroupKeys[featureId] = next(iter(tokens))
-            else:
-                featureGroupKeys[featureId] = (
-                    "shared",
-                    featureComponentById[featureId],
-                    tuple(sorted(tokens, key=repr)),
-                )
+            if mergedCuts:
+                cutsByFeature[feature.id()] = mergedCuts
 
-        # Convert the descriptive keys into compact integer attribute values.
-        groupKeys = sorted(set(featureGroupKeys.values()), key=repr)
-        groupIdByKey = {
-            groupKey: groupId for groupId, groupKey in enumerate(groupKeys)
-        }
-        featureGroups = {
-            featureId: groupIdByKey[groupKey]
-            for featureId, groupKey in featureGroupKeys.items()
-        }
-        return featureGroups
-
-    def restoreLineGeometries(self, lineLayer, originalGeometries):
-        """Restore the exact saved geometries after graph analysis."""
-        if not originalGeometries:
-            return
-
-        failures = []
-        lineLayer.beginEditCommand("Restore original line geometries")
-        try:
-            for featureId, geometry in originalGeometries.items():
-                if not lineLayer.changeGeometry(featureId, geometry):
-                    failures.append(featureId)
-        finally:
-            lineLayer.endEditCommand()
-
-        if failures:
-            raise RuntimeError(
-                "Could not restore original geometry for feature(s): {}.".format(
-                    ", ".join(str(featureId) for featureId in failures)
-                )
-            )
+        return cutsByFeature
 
     def manipulateLineGeometryToStopAtPoints(
         self, lineLayer, pointLayer, maxDistanceForChange
@@ -730,7 +427,10 @@ class DisconnectedIslandsModified(object):
                     if squaredDistance > maxSquaredDistance:
                         continue
 
-                    if line[0].distance(point) < line[-1].distance(point):
+                    startDistance = line[0].distance(point)
+                    endDistance = line[-1].distance(point)
+                    snapStart = startDistance < endDistance
+                    if snapStart:
                         snappedLine = [point] + line[afterVertex:]
                     else:
                         snappedLine = line[:afterVertex] + [point]
@@ -870,11 +570,22 @@ class DisconnectedIslandsModified(object):
         return outputLayer
 
     def buildNetworkGraph(
-        self, lineLayer, attributeIndex, tolerance, progress, nx
+        self,
+        lineLayer,
+        attributeIndex,
+        tolerance,
+        progress,
+        nx,
+        degroupCutsByFeature,
     ):
-        """Build the line graph and find its connected components."""
+        """Build the graph, cutting line paths at selected cabinet points.
+
+        Point layers are not graph inputs. The snap layer may first change
+        nearby line geometry. The degroup cuts create two distinct graph
+        nodes at each matching cabinet location; output geometries are split
+        later, after connected components and per-segment groups are known.
+        """
         graph = nx.MultiGraph()
-        terminalOccurrencesByNode = {}
         lineLayer.beginEditCommand("Clear group values and build graph")
         try:
             for count, feature in enumerate(lineLayer.getFeatures(), 1):
@@ -894,38 +605,105 @@ class DisconnectedIslandsModified(object):
                 if len(line) < 2:
                     continue
 
-                if self.dlg.degroupRadioButton.isChecked():
-                    for endpointIndex, endpoint in (
-                        (0, line[0]),
-                        (len(line) - 1, line[-1]),
-                    ):
-                        pointIds = self._degroupEndpointPointIds.get(
-                            (feature.id(), endpointIndex), []
-                        )
-                        if pointIds:
-                            node = self._networkNodeKey(endpoint, tolerance)
-                            occurrence = (
-                                tuple(sorted(set(pointIds))),
-                                feature.id(),
-                                endpointIndex,
-                            )
-                            terminalOccurrencesByNode.setdefault(
-                                node, set()
-                            ).add(occurrence)
-
-                if self.dlg.startEndRadioButton.isChecked():
-                    graph.add_edge(
-                        self._networkNodeKey(line[0], tolerance),
-                        self._networkNodeKey(line[-1], tolerance),
-                        fid=feature.id(),
+                featureId = feature.id()
+                cumulativeDistances = [0.0]
+                for start, end in zip(line, line[1:]):
+                    cumulativeDistances.append(
+                        cumulativeDistances[-1] + start.distance(end)
                     )
-                elif self.dlg.allRadioButton.isChecked():
-                    for index in range(len(line) - 1):
-                        graph.add_edge(
-                            self._networkNodeKey(line[index], tolerance),
-                            self._networkNodeKey(line[index + 1], tolerance),
-                            fid=feature.id(),
+
+                markers = []
+                vertexIndexes = (
+                    range(len(line))
+                    if self.dlg.allRadioButton.isChecked()
+                    else (0, len(line) - 1)
+                )
+                for vertexIndex in vertexIndexes:
+                    markers.append(
+                        {
+                            "chainage": cumulativeDistances[vertexIndex],
+                            "point": line[vertexIndex],
+                            "point_ids": [],
+                        }
+                    )
+                for cut in degroupCutsByFeature.get(featureId, []):
+                    markers.append(
+                        {
+                            "chainage": cut["chainage"],
+                            "point": cut["point"],
+                            "point_ids": cut["point_ids"],
+                        }
+                    )
+                markers.sort(key=lambda marker: marker["chainage"])
+
+                mergedMarkers = []
+                markerMergeDistance = max(tolerance * 1e-6, 1e-9)
+                for marker in markers:
+                    if (
+                        mergedMarkers
+                        and abs(
+                            mergedMarkers[-1]["chainage"]
+                            - marker["chainage"]
                         )
+                        <= markerMergeDistance
+                    ):
+                        mergedMarkers[-1]["point_ids"].extend(
+                            marker["point_ids"]
+                        )
+                        if marker["point_ids"]:
+                            mergedMarkers[-1]["point"] = marker["point"]
+                    else:
+                        mergedMarkers.append(marker)
+
+                cutIndex = 0
+                for marker in mergedMarkers:
+                    if marker["point_ids"]:
+                        marker["cut_index"] = cutIndex
+                        cutIndex += 1
+                    else:
+                        marker["cut_index"] = None
+
+                segmentIndex = 0
+                for markerIndex in range(len(mergedMarkers) - 1):
+                    startMarker = mergedMarkers[markerIndex]
+                    endMarker = mergedMarkers[markerIndex + 1]
+                    if (
+                        endMarker["chainage"] - startMarker["chainage"]
+                        <= markerMergeDistance
+                    ):
+                        continue
+
+                    if startMarker["cut_index"] is None:
+                        startNode = self._networkNodeKey(
+                            startMarker["point"], tolerance
+                        )
+                    else:
+                        startNode = (
+                            "degroup",
+                            featureId,
+                            startMarker["cut_index"],
+                            "after",
+                        )
+
+                    if endMarker["cut_index"] is None:
+                        endNode = self._networkNodeKey(
+                            endMarker["point"], tolerance
+                        )
+                    else:
+                        endNode = (
+                            "degroup",
+                            featureId,
+                            endMarker["cut_index"],
+                            "before",
+                        )
+
+                    graph.add_edge(
+                        startNode,
+                        endNode,
+                        fid=(featureId, segmentIndex),
+                    )
+                    if endMarker["cut_index"] is not None:
+                        segmentIndex += 1
 
                 if count % 100 == 0:
                     QApplication.processEvents()
@@ -939,34 +717,186 @@ class DisconnectedIslandsModified(object):
             graph.subgraph(nodes)
             for nodes in nx.connected_components(graph)
         ]
-        return components, terminalOccurrencesByNode
+        return components
 
     def getFeatureComponentGroups(self, connectedComponents):
-        """Map each line feature to its connected component."""
+        """Map each (source feature, cabinet-delimited segment) to a group."""
         featureGroups = {}
         for componentIndex, component in enumerate(connectedComponents):
             for _, _, edgeData in component.edges(data=True):
                 featureGroups[edgeData["fid"]] = componentIndex
         return featureGroups
 
-    def updateGroupValues(self, lineLayer, attributeIndex, featureGroups):
-        """Write the calculated group number to each line feature."""
-        lineLayer.beginEditCommand("Update group values")
-        try:
-            for featureId, group in featureGroups.items():
-                if not lineLayer.changeAttributeValue(
-                    featureId, attributeIndex, group
+    def _splitLineAtCabinetCuts(self, line, cuts, tolerance):
+        """Return ordered line pieces between interior cabinet cut positions."""
+        cumulativeDistances = [0.0]
+        for start, end in zip(line, line[1:]):
+            cumulativeDistances.append(
+                cumulativeDistances[-1] + start.distance(end)
+            )
+        totalDistance = cumulativeDistances[-1]
+        endpointMargin = max(tolerance * 1e-6, 1e-9)
+        interiorCuts = [
+            cut
+            for cut in cuts
+            if endpointMargin < cut["chainage"] < totalDistance - endpointMargin
+        ]
+        if not interiorCuts:
+            return [QgsGeometry.fromPolylineXY(line)]
+
+        boundaries = [
+            {
+                "chainage": 0.0,
+                "point": line[0],
+            }
+        ]
+        boundaries.extend(
+            {
+                "chainage": cut["chainage"],
+                "point": cut["point"],
+            }
+            for cut in interiorCuts
+        )
+        boundaries.append(
+            {
+                "chainage": totalDistance,
+                "point": line[-1],
+            }
+        )
+
+        lineParts = []
+        for startBoundary, endBoundary in zip(
+            boundaries, boundaries[1:]
+        ):
+            startDistance = startBoundary["chainage"]
+            endDistance = endBoundary["chainage"]
+            part = [startBoundary["point"]]
+            for vertexIndex in range(1, len(line) - 1):
+                vertexDistance = cumulativeDistances[vertexIndex]
+                if startDistance < vertexDistance < endDistance:
+                    part.append(line[vertexIndex])
+            part.append(endBoundary["point"])
+
+            cleanedPart = []
+            for point in part:
+                if (
+                    not cleanedPart
+                    or cleanedPart[-1].distance(point) > 1e-12
                 ):
+                    cleanedPart.append(point)
+            if len(cleanedPart) >= 2:
+                lineParts.append(QgsGeometry.fromPolylineXY(cleanedPart))
+
+        if len(lineParts) != len(interiorCuts) + 1:
+            raise RuntimeError(
+                "Could not split a line into all cabinet-delimited parts."
+            )
+        return lineParts
+
+    def writeSegmentGroups(
+        self, lineLayer, attributeIndex, segmentGroups, cutsByFeature, tolerance
+    ):
+        """Write group IDs and split output features at interior cabinets."""
+        featureIdsBySource = {}
+        for sourceFeatureId, segmentIndex in segmentGroups:
+            featureIdsBySource.setdefault(sourceFeatureId, set()).add(
+                segmentIndex
+            )
+
+        splitFeatures = []
+        lineLayer.beginEditCommand("Write groups and split cabinet lines")
+        try:
+            for sourceFeatureId, segmentIndexes in featureIdsBySource.items():
+                sourceFeature = lineLayer.getFeature(sourceFeatureId)
+                if not sourceFeature.isValid():
                     raise RuntimeError(
-                        "Could not update the group value for line {}.".format(
-                            featureId
+                        "Could not reload source line {}.".format(
+                            sourceFeatureId
                         )
                     )
+
+                geometry = sourceFeature.geometry()
+                QgsGeometry.convertToSingleType(geometry)
+                line = geometry.asPolyline()
+                if len(line) < 2:
+                    continue
+
+                cuts = cutsByFeature.get(sourceFeatureId, [])
+                lineParts = self._splitLineAtCabinetCuts(
+                    line, cuts, tolerance
+                )
+                if sorted(segmentIndexes) != list(range(len(lineParts))):
+                    raise RuntimeError(
+                        "The graph group mapping does not match the output "
+                        "segments for line {}.".format(sourceFeatureId)
+                    )
+
+                sourceAttributes = sourceFeature.attributes()
+                for segmentIndex, partGeometry in enumerate(lineParts):
+                    group = segmentGroups[
+                        (sourceFeatureId, segmentIndex)
+                    ]
+                    if segmentIndex == 0:
+                        if len(lineParts) > 1 and not lineLayer.changeGeometry(
+                            sourceFeatureId, partGeometry
+                        ):
+                            raise RuntimeError(
+                                "Could not update source line {}.".format(
+                                    sourceFeatureId
+                                )
+                            )
+                        if not lineLayer.changeAttributeValue(
+                            sourceFeatureId, attributeIndex, group
+                        ):
+                            raise RuntimeError(
+                                "Could not assign a group to line {}.".format(
+                                    sourceFeatureId
+                                )
+                            )
+                    else:
+                        splitFeature = QgsFeature(lineLayer.fields())
+                        splitFeature.setAttributes(sourceAttributes)
+                        splitFeature.setGeometry(partGeometry)
+                        splitFeature.setAttribute(attributeIndex, group)
+                        splitFeatures.append(splitFeature)
+
         except Exception:
             lineLayer.destroyEditCommand()
             raise
         else:
             lineLayer.endEditCommand()
+        return splitFeatures
+
+    def addSplitFeaturesToProvider(self, lineLayer, splitFeatures):
+        """Insert split pieces with unique persistent GeoPackage feature IDs."""
+        if not splitFeatures:
+            return 0
+
+        provider = lineLayer.dataProvider()
+        nextFeatureId = max(
+            0,
+            max(
+                (feature.id() for feature in lineLayer.getFeatures()),
+                default=0,
+            ),
+        ) + 1
+        primaryKeyIndexes = provider.pkAttributeIndexes()
+        for offset, feature in enumerate(splitFeatures):
+            featureId = nextFeatureId + offset
+            feature.setId(featureId)
+            for primaryKeyIndex in primaryKeyIndexes:
+                feature.setAttribute(primaryKeyIndex, featureId)
+
+        if not provider.addFeatures(splitFeatures):
+            providerError = provider.lastError()
+            message = "Could not save the split line features."
+            if providerError:
+                message = "{} {}".format(message, providerError)
+            raise RuntimeError(message)
+
+        lineLayer.updateExtents()
+        lineLayer.triggerRepaint()
+        return len(splitFeatures)
 
     def updateLayerStyling(self, lineLayer, groupFieldName, groups):
         """Style the output layer with a different color for each group."""
@@ -998,7 +928,7 @@ class DisconnectedIslandsModified(object):
     def processLineLayer(
         self, pointLayer, degroupPointLayer, outputLayer, nx
     ):
-        """Snap, group, and save the modified line layer."""
+        """Snap, split at selected cabinets, group, and save the output copy."""
         attributeIndex = self.getAttributeIndex(outputLayer)
         if attributeIndex < 0:
             return attributeIndex
@@ -1014,7 +944,7 @@ class DisconnectedIslandsModified(object):
         self.iface.messageBar().pushWidget(progressMessage, Qgis.Info)
 
         tolerance = max(self.dlg.toleranceSpinBox.value(), 0.000001)
-        originalGeometries = {}
+        degroupCutsByFeature = {}
         try:
             self.manipulateLineGeometryToStopAtPoints(
                 outputLayer,
@@ -1022,72 +952,69 @@ class DisconnectedIslandsModified(object):
                 self.dlg.minDistSpinBox.value(),
             )
             if degroupPointLayer is not None:
-                originalGeometries = self.prepareLineDegrouping(
+                degroupCutsByFeature = self.prepareLineDegrouping(
                     outputLayer, degroupPointLayer, tolerance
                 )
-                if not originalGeometries:
+                if not degroupCutsByFeature:
                     self.iface.messageBar().pushMessage(
                         "Degrouping",
-                        "No line endpoints shared a graph node with the "
-                        "selected degrouping points.",
+                        "No line features matched the selected degrouping "
+                        "points within the graph tolerance.",
                         level=Qgis.Warning,
                     )
 
-            connectedComponents, terminalOccurrencesByNode = (
-                self.buildNetworkGraph(
-                    outputLayer,
-                    attributeIndex,
-                    tolerance,
-                    progress,
-                    nx,
-                )
+            connectedComponents = self.buildNetworkGraph(
+                outputLayer,
+                attributeIndex,
+                tolerance,
+                progress,
+                nx,
+                degroupCutsByFeature,
             )
-            self.restoreLineGeometries(outputLayer, originalGeometries)
-            originalGeometries = {}
 
-            featureGroups = self.getFeatureComponentGroups(
+            segmentGroups = self.getFeatureComponentGroups(
                 connectedComponents
             )
-            if degroupPointLayer is not None:
-                featureGroups = self.assignCabinetPairGroups(
-                    connectedComponents,
-                    terminalOccurrencesByNode,
-                    nx,
-                )
 
-            self.updateGroupValues(
-                outputLayer, attributeIndex, featureGroups
+            splitFeatures = self.writeSegmentGroups(
+                outputLayer,
+                attributeIndex,
+                segmentGroups,
+                degroupCutsByFeature,
+                tolerance,
             )
-            groups = set(featureGroups.values())
+            groups = set(segmentGroups.values())
             if self.dlg.stylingCheckBox.isChecked():
                 self.updateLayerStyling(
                     outputLayer, groupFieldName, groups
                 )
 
             if not outputLayer.commitChanges():
+                commitErrors = outputLayer.commitErrors()
+                outputLayer.rollBack()
+                errorMessage = "Could not save changes to the modified layer."
+                if commitErrors:
+                    errorMessage = "{} {}".format(
+                        errorMessage, "; ".join(commitErrors)
+                    )
                 raise RuntimeError(
-                    "Could not save changes to the modified layer."
+                    errorMessage
                 )
 
-            if degroupPointLayer is not None:
-                successMessage = (
-                    "Assigned {} cabinet-pair/shared groups in layer {}"
-                    .format(len(groups), outputLayer.name())
+            addedFeatureCount = self.addSplitFeaturesToProvider(
+                outputLayer, splitFeatures
+            )
+            successMessage = (
+                "Found {} connected groups in layer {} and added {} "
+                "split line feature(s) at cabinet points."
+                .format(
+                    len(groups),
+                    outputLayer.name(),
+                    addedFeatureCount,
                 )
-            else:
-                successMessage = (
-                    "Found main network and {} disconnected islands "
-                    "modified in layer {}."
-                    .format(max(len(groups) - 1, 0), outputLayer.name())
-                )
+            )
         finally:
-            try:
-                if originalGeometries:
-                    self.restoreLineGeometries(
-                        outputLayer, originalGeometries
-                    )
-            finally:
-                self.iface.messageBar().clearWidgets()
+            self.iface.messageBar().clearWidgets()
 
         self.iface.messageBar().pushMessage(
             successMessage, level=Qgis.Success

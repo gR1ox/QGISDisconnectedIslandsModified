@@ -204,7 +204,7 @@
      <item row="3" column="0">
       <widget class="QCheckBox" name="degroupRadioButton">
        <property name="toolTip">
-        <string>Temporarily separate matching line endpoints by up to twice the graph tolerance, then restore their geometries before saving</string>
+        <string>Split lines at matching points, including points along a line, and keep the resulting graph branches separate at each point</string>
        </property>
        <property name="text">
         <string>Do degrouping</string>

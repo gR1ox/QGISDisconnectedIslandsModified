@@ -37,11 +37,14 @@ class DisconnectedIslandsModifiedDialog(QtWidgets.QDialog, FORM_CLASS):
     def onDropDownChange(self):
         self.attributeNameEditBox.clear()
         lineName = self.layerRoadComboBox.currentText()
-        lineLayer = QgsProject.instance().mapLayersByName(lineName)[0]
-        try:
-            self.attributeNameEditBox.addItems([attr for attr in lineLayer.attributeAliases()])
-        except Exception as e:
-            pass
+        if not lineName:
+            return
+
+        lineLayers = QgsProject.instance().mapLayersByName(lineName)
+        if not lineLayers:
+            return
+
+        self.attributeNameEditBox.addItems(lineLayers[0].fields().names())
 
     def __init__(self, parent=None):
         """Constructor."""

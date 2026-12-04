@@ -12,7 +12,7 @@ name=Disconnected Islands Modified
 qgisMinimumVersion=3.0
 qgisMaximumVersion=4.99
 description=Finds disconnected "islands" in a transport network layer, so that a routing tool will work between all nodes, duplicates the selected line layer to modify geometry and make the lines closest to the select point layer converge onto with context. A tolerance field allows for imperfect topology. Now supports options for vertices. Original author "Peter Smythe @ AfriGIS"
-version=2.3.3
+version=2.3.5
 author=Magnus Jespersgaard
 email=magnus.jespersgaard@gmail.com
 
@@ -33,15 +33,19 @@ repository=https://github.com/gR1ox/QGISDisconnectedIslandsModified
 
 # Uncomment the following line and add your changelog:
 changelog=
+    Version 2.3.5 (2026-12-04)
+    - Fixed degrouping group assignments to use connected components, splitting only at selected degrouping points.
+    Version 2.3.4 (2026-11-27)
+    - Fixed security concern QGIS security check found<br/>
     Version 2.3.3 (2026-11-27)
-    - Added optional degrouping using a selected point layer, with cabinet-pair/shared grouping.
-    - Refactored the processing flow, removed diagnostic logging, and documented cabinet-pair grouping.
+    - Added optional degrouping using a selected point layer, with cabinet-pair/shared grouping.<br/>
+    - Refactored the processing flow, removed diagnostic logging, and documented cabinet-pair grouping.<br/>
     Version 2.3.2 (2026-11-20)
-    - Remade copying of old layer, since it changed its geometry, now prompts user to save the new layer on their computer.
+    - Remade copying of old layer, since it changed its geometry, now prompts user to save the new layer on their computer.<br/>
 	Version 2.3.1 (2026-11-13)
-	- Use of randbelow instead of randint because of QGIS security check when uploading plugins + comment of # nosec to avoid this problem
+	- Use of randbelow instead of randint because of QGIS security check when uploading plugins + comment of # nosec to avoid this problem<br/>
 	Version 2.3.0 (2026-11-13)
-	- Start of Disconnected islands modified to make lines converge on points with context
+	- Start of Disconnected islands modified to make lines converge on points with context<br/>
 	Version 2.2.0 (2026-05-18)
     - Port to QGIS 4 / Qt 6 (PyQt6) while remaining compatible with QGIS 3<br/>
     Version 2.1.0 (2024-07-10)
