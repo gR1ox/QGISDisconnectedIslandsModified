@@ -67,10 +67,10 @@ class DisconnectedIslandsModified(object):
 
     def _alignLeftVCenter(self):
         """Return AlignLeft|AlignVCenter for Qt5 and Qt6."""
-        try:
-            return Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
-        except AttributeError:
-            return Qt.AlignLeft | Qt.AlignVCenter
+        return (
+            Qt.AlignmentFlag.AlignLeft
+            | Qt.AlignmentFlag.AlignVCenter
+        )
 
     def __init__(self, iface):
         """Constructor.
@@ -195,12 +195,12 @@ class DisconnectedIslandsModified(object):
             attrName = self.dlg.newAttributeNameEditBox.text()
         # TODO: If attrName is longer than 10, something fails later.  Move validation to a signal that checks storageType in the UI.
         if len(attrName) > 10 and lineLayer.storageType() == 'ESRI Shapefile':
-            self.iface.messageBar().pushMessage("Error", "For ESRI Shapefiles, the maximum length of any attribute name is 10. Please choose a shorter attribute name.", level=Qgis.Critical)
+            self.iface.messageBar().pushMessage("Error", "For ESRI Shapefiles, the maximum length of any attribute name is 10. Please choose a shorter attribute name.", level=Qgis.MessageLevel.Critical)
             return -3
         attrIdx = lineLayer.dataProvider().fieldNameIndex(attrName)
         if attrIdx == -1:  # attribute doesn't exist, so create it
             caps = lineLayer.dataProvider().capabilities()
-            if caps & QgsVectorDataProvider.AddAttributes:
+            if caps & QgsVectorDataProvider.Capability.AddAttributes:
                 # QgsField accepts either a QVariant.Type (Qt5) or a
                 # QMetaType.Type (Qt6) depending on the QGIS build.
                 lineLayer.dataProvider().addAttributes(
@@ -209,15 +209,15 @@ class DisconnectedIslandsModified(object):
                 attrIdx = lineLayer.dataProvider().fieldNameIndex(attrName)
                 lineLayer.updateFields()
                 if attrIdx == -1:
-                    self.iface.messageBar().pushMessage("Error", "Failed to create attribute!", level=Qgis.Critical)
+                    self.iface.messageBar().pushMessage("Error", "Failed to create attribute!", level=Qgis.MessageLevel.Critical)
                     return -1
             else:
-                self.iface.messageBar().pushMessage("Error", "Failed to add attribute!", level=Qgis.Critical)
+                self.iface.messageBar().pushMessage("Error", "Failed to add attribute!", level=Qgis.MessageLevel.Critical)
                 return -1
         else:
             # Maybe delete? Script doesnt work if overwrite is not checked
             if not self.dlg.overwriteCheckBox.isChecked():
-                self.iface.messageBar().pushMessage("Error", "Attribute already exists - please tick Overwrite to confirm!", level=Qgis.Critical)
+                self.iface.messageBar().pushMessage("Error", "Attribute already exists - please tick Overwrite to confirm!", level=Qgis.MessageLevel.Critical)
                 return -2
         return attrIdx
 
@@ -230,7 +230,7 @@ class DisconnectedIslandsModified(object):
             self.iface.messageBar().pushMessage(
                 "Error in plugin disconnected-islands-modified",
                 "NetworkX module is required and missing. Please install it manually, e.g. 'pip install networkx' in the QGIS Python environment, then restart QGIS.",
-                level=Qgis.Critical,
+                level=Qgis.MessageLevel.Critical,
             )
             return -1
         return 0
@@ -245,7 +245,10 @@ class DisconnectedIslandsModified(object):
         This method does not edit geometry; it records graph cut positions.
         Interior matches are later written as separate output line features.
         """
-        if pointLayer.geometryType() != QgsWkbTypes.PointGeometry:
+        if (
+            pointLayer.geometryType()
+            != QgsWkbTypes.GeometryType.PointGeometry
+        ):
             raise ValueError("The degrouping layer must contain point geometries.")
 
         tolerance = max(float(tolerance), 1e-6)
@@ -482,7 +485,7 @@ class DisconnectedIslandsModified(object):
             self.iface.messageBar().pushMessage(
                 "Error",
                 "Failed to load one of the selected layers.",
-                level=Qgis.Critical,
+                level=Qgis.MessageLevel.Critical,
             )
             return None
         return lineLayer, pointLayer, degroupPointLayer
@@ -491,28 +494,35 @@ class DisconnectedIslandsModified(object):
         self, lineLayer, pointLayer, degroupPointLayer
     ):
         """Check that the selected layers have the required geometry types."""
-        if lineLayer.geometryType() != QgsWkbTypes.LineGeometry:
+        if (
+            lineLayer.geometryType()
+            != QgsWkbTypes.GeometryType.LineGeometry
+        ):
             self.iface.messageBar().pushMessage(
                 "Error",
                 "The selected road layer must contain line geometries.",
-                level=Qgis.Critical,
+                level=Qgis.MessageLevel.Critical,
             )
             return False
-        if pointLayer.geometryType() != QgsWkbTypes.PointGeometry:
+        if (
+            pointLayer.geometryType()
+            != QgsWkbTypes.GeometryType.PointGeometry
+        ):
             self.iface.messageBar().pushMessage(
                 "Error",
                 "The snap layer must contain point geometries.",
-                level=Qgis.Critical,
+                level=Qgis.MessageLevel.Critical,
             )
             return False
         if (
             degroupPointLayer is not None
-            and degroupPointLayer.geometryType() != QgsWkbTypes.PointGeometry
+            and degroupPointLayer.geometryType()
+            != QgsWkbTypes.GeometryType.PointGeometry
         ):
             self.iface.messageBar().pushMessage(
                 "Error",
                 "The degrouping layer must contain point geometries.",
-                level=Qgis.Critical,
+                level=Qgis.MessageLevel.Critical,
             )
             return False
         return True
@@ -540,11 +550,11 @@ class DisconnectedIslandsModified(object):
             QgsProject.instance().transformContext(),
             options,
         )
-        if error != QgsVectorFileWriter.NoError:
+        if error != QgsVectorFileWriter.WriterError.NoError:
             self.iface.messageBar().pushMessage(
                 "Error",
                 "Could not copy layer: {}".format(errorMessage),
-                level=Qgis.Critical,
+                level=Qgis.MessageLevel.Critical,
             )
             return None
 
@@ -555,7 +565,7 @@ class DisconnectedIslandsModified(object):
             self.iface.messageBar().pushMessage(
                 "Error",
                 "Could not open the modified layer.",
-                level=Qgis.Critical,
+                level=Qgis.MessageLevel.Critical,
             )
             return None
 
@@ -564,7 +574,7 @@ class DisconnectedIslandsModified(object):
             self.iface.messageBar().pushMessage(
                 "Error",
                 "Could not start editing the modified layer.",
-                level=Qgis.Critical,
+                level=Qgis.MessageLevel.Critical,
             )
             return None
         return outputLayer
@@ -941,7 +951,9 @@ class DisconnectedIslandsModified(object):
         progress.setMaximum(outputLayer.featureCount())
         progress.setAlignment(self._alignLeftVCenter())
         progressMessage.layout().addWidget(progress)
-        self.iface.messageBar().pushWidget(progressMessage, Qgis.Info)
+        self.iface.messageBar().pushWidget(
+            progressMessage, Qgis.MessageLevel.Info
+        )
 
         tolerance = max(self.dlg.toleranceSpinBox.value(), 0.000001)
         degroupCutsByFeature = {}
@@ -960,7 +972,7 @@ class DisconnectedIslandsModified(object):
                         "Degrouping",
                         "No line features matched the selected degrouping "
                         "points within the graph tolerance.",
-                        level=Qgis.Warning,
+                        level=Qgis.MessageLevel.Warning,
                     )
 
             connectedComponents = self.buildNetworkGraph(
@@ -1017,7 +1029,7 @@ class DisconnectedIslandsModified(object):
             self.iface.messageBar().clearWidgets()
 
         self.iface.messageBar().pushMessage(
-            successMessage, level=Qgis.Success
+            successMessage, level=Qgis.MessageLevel.Success
         )
         return 0
 
@@ -1056,6 +1068,6 @@ class DisconnectedIslandsModified(object):
             self.iface.messageBar().pushMessage(
                 "Error",
                 "Processing failed: {}".format(error),
-                level=Qgis.Critical,
+                level=Qgis.MessageLevel.Critical,
             )
             return -1
